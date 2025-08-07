@@ -1,0 +1,1094 @@
+'''
+Copyright 2020 Flexera Software LLC
+See LICENSE.TXT for full license text
+SPDX-License-Identifier: MIT
+
+Author : sgeary  
+Created On : Fri Aug 07 2020
+File : report_data.py
+'''
+
+import logging
+import traceback
+from operator import length_hint
+
+import common.api.project.get_project_inventory
+import common.api.project.get_inventory_summary
+import common.api.project.get_delta_inventory_from_last_scan
+import common.project_heirarchy
+import common.api.license.license_lookup
+import common.api.project.get_project_information
+
+logger = logging.getLogger(__name__)
+
+licenseMappings = {}
+
+#-------------------------------------------------
+def gather_data_for_report(baseURL, authToken, reportData):
+    logger.info("Entering gather_data_for_report")
+
+    tableData = []
+    inventoryData = []
+
+    newInventory = common.api.project.get_delta_inventory_from_last_scan.get_delta_inventory_from_last_scan_with_inventory_updated_type_new(baseURL, reportData["primaryProjectID"], authToken)
+    if newInventory is None or (isinstance(newInventory, dict) and "error" in newInventory):
+        logger.info("No new inventory found")
+    else:
+        for inventoryItem in newInventory["inventoryItems"]:
+            inventoryId = inventoryItem["inventoryId"]
+            componentName = inventoryItem["componentName"]
+            componentVersionName = inventoryItem["versionName"]
+            licenseName = inventoryItem["licenseName"]
+            inventoryName = inventoryItem["inventoryName"]
+            type = 'new'
+            inventoryLink = baseURL + "/codeinsight/FNCI#myprojectdetails/?id=" + str(reportData["primaryProjectID"]) + "&tab=projectInventory&pinv=" + str(inventoryId)
+
+            inventoryData.append({
+                "inventoryId": inventoryId,
+                "componentName": componentName,
+                "componentVersionName": componentVersionName,
+                "licenseName": licenseName,
+                "type": type,
+                "inventoryName": inventoryName,
+                "inventoryLink": inventoryLink
+            })  
+
+    updatedInventory = common.api.project.get_delta_inventory_from_last_scan.get_delta_inventory_from_last_scan_with_inventory_updated_type_modify(baseURL, reportData["primaryProjectID"], authToken)
+
+    if updatedInventory is None or (isinstance(updatedInventory, dict) and "error" in updatedInventory):
+        logger.info("No updated inventory found")
+    else:
+        for inventoryItem in updatedInventory["inventoryItems"]:
+            inventoryId = inventoryItem["inventoryId"]
+            componentName = inventoryItem["componentName"]
+            componentVersionName = inventoryItem["versionName"]
+            licenseName = inventoryItem["licenseName"]
+            inventoryName = inventoryItem["inventoryName"]
+            type = 'modified'
+            inventoryLink = baseURL + "/codeinsight/FNCI#myprojectdetails/?id=" + str(reportData["primaryProjectID"]) + "&tab=projectInventory&pinv=" + str(inventoryId)
+
+            inventoryData.append({
+                "inventoryId": inventoryId,
+                "componentName": componentName,
+                "componentVersionName": componentVersionName,
+                "licenseName": licenseName,
+                "type": type,
+                "inventoryName": inventoryName,
+                "inventoryLink": inventoryLink
+            }) 
+
+    removedInventory = common.api.project.get_delta_inventory_from_last_scan.get_delta_inventory_from_last_scan_with_inventory_updated_type_removed(baseURL, reportData["primaryProjectID"], authToken)
+
+    if removedInventory is None or (isinstance(removedInventory, dict) and "error" in removedInventory):
+        logger.info("No removed inventory found")
+    else:
+        for inventoryItem in removedInventory["inventoryItems"]:
+            inventoryId = inventoryItem["inventoryId"]
+            componentName = inventoryItem["componentName"]
+            componentVersionName = inventoryItem["versionName"]
+            licenseName = inventoryItem["licenseName"]
+            inventoryName = inventoryItem["inventoryName"]
+            type = 'removed'
+            inventoryLink = baseURL + "/codeinsight/FNCI#myprojectdetails/?id=" + str(reportData["primaryProjectID"]) + "&tab=projectInventory&pinv=" + str(inventoryId)
+
+            inventoryData.append({
+                "inventoryId": inventoryId,
+                "componentName": componentName,
+                "componentVersionName": componentVersionName,
+                "licenseName": licenseName,
+                "type": type,
+                "inventoryName": inventoryName,
+                "inventoryLink": inventoryLink
+            })
+
+    # Remove duplicate entries from inventoryData
+    unique_inventory = {item["inventoryId"]: item for item in inventoryData}
+    inventoryData = list(unique_inventory.values())
+    inventoryData = sorted(inventoryData, key=lambda x: x["inventoryName"])
+
+    projectDetails = common.api.project.get_project_information.get_project_information_summary(baseURL, reportData["primaryProjectID"], authToken)
+    projectName = projectDetails["name"]
+
+    reportData.update({
+        "primaryProjectName": projectName,
+        "tableData": inventoryData
+    })
+
+    return reportData
+
+
+
+#-------------------------------------------------
+def gather_data_for_report_new(baseURL, authToken, reportData):
+    logger.info("Entering gather_data_for_report_new")
+
+    primaryProjectID = reportData["primaryProjectID"]
+    tableData = []
+
+    # Get inventory details for primary project
+    inventoryName, primaryProjectName, primaryProjectInventoryData, primaryProjectInventoryCount = get_project_details_new(
+        baseURL, authToken, primaryProjectID, reportData)
+    api_data_new = get_project_details_new(baseURL, authToken, primaryProjectID, reportData)
+
+
+    if "errorMsg" in primaryProjectInventoryData:
+        return primaryProjectInventoryData
+
+    primaryProjectList = [primaryProjectName]
+    setPrimaryProjectInventoryData = set(primaryProjectInventoryData)
+    commonComponents = list(setPrimaryProjectInventoryData)
+    addedToPrimaryProject_C = list(setPrimaryProjectInventoryData)
+    removedFromOtherProject_C = list(setPrimaryProjectInventoryData)
+
+    # Get data for the components that are in common to both reports
+    for componentId in commonComponents:
+        componentName = primaryProjectInventoryData[componentId]["componentName"]
+        tableRows = compare_CV(componentName, primaryProjectInventoryData[componentId],
+                               primaryProjectInventoryData[componentId])
+
+        for tableRow in tableRows:
+            # Based on the results determine the matchType
+            primaryProjectVersion = tableRow[1]
+            primaryProjectLicense = tableRow[2]
+            # TODO: Add null check for version and license
+            cvlName = f"{componentName} {primaryProjectVersion} ({primaryProjectLicense})"
+            primaryProjectInvName = cvlName
+            tableRow[3] = cvlName
+            primaryProjectPublicationState = tableRow[4]
+
+            # Apply match type if not already applied
+            if len(tableRow) == 5:
+                matchType = "C"  # At a bare minimum the components match here
+
+                if primaryProjectVersion == primaryProjectVersion:
+                    matchType += "V"
+                if primaryProjectLicense == primaryProjectLicense:
+                    matchType += "L"
+                if primaryProjectPublicationState == primaryProjectPublicationState:
+                    matchType += "P"
+                if primaryProjectInvName == primaryProjectInvName:
+                    matchType += "I"
+
+                tableRow.append(matchType)
+            tableData.append(tableRow)
+
+    # Get data for the components that are unique to the primary project
+    for component in addedToPrimaryProject_C:
+        matchType = "addedToPrimaryProject"
+        componentName = primaryProjectInventoryData[component]["componentName"]
+
+    # Get data for the components that are unique to the other project
+    for component in removedFromOtherProject_C:
+        matchType = "removedFromOtherProject"
+        componentName = primaryProjectInventoryData[component]["componentName"]
+
+    # Sort the information by the component name
+    tableData = sorted(tableData, key=lambda x: x[0])
+
+    # Update report data
+    reportData.update({
+        "inventoryName": inventoryName,
+        "primaryProjectName": primaryProjectName,
+        "primaryProjectList": primaryProjectList,
+        "primaryProjectInventoryCount": primaryProjectInventoryCount,
+        "tableData": tableData
+    })
+
+    return reportData
+
+
+#------------------------------------------
+def get_project_details(baseURL, authToken, projectID, reportData):
+    inventoryData = {} # Create a dictionary containing the inventory data using name strings as keys
+    inventoryCount = {}
+    inventoryCount["total"] = 0
+
+    #reportOptions = reportData["reportOptions"]
+    releaseVersion = reportData["releaseVersion"]
+    includeUnpublishedInventory = False  # True/False
+
+    projectList = common.project_heirarchy.create_project_heirarchy(baseURL, authToken, projectID, False)
+
+    #  Gather the details for each project and summerize the datas
+    for project in projectList:
+        projectName = project["projectName"]
+    projectInventoryCount = 0
+
+    if includeUnpublishedInventory:
+        publishedStates = ["PUBLISHED", "UNPUBLISHED"]
+    else:
+        publishedStates = ["PUBLISHED"]
+
+        for publishedState in publishedStates:
+
+            logger.info("        Getting %s inventory for project: %s %s" %(publishedState.lower(), projectName, projectID))
+            logger.info("        Getting %s inventory for project: %s" % (authToken, baseURL))
+            #projectInventoryResponse = common.api.project.get_inventory_summary.get_project_inventory_without_vulns(baseURL, projectID, authToken)
+            projectInventoryResponse = common.api.project.get_delta_inventory_from_last_scan.get_delta_inventory_from_last_scan_with_inventory_updated_type_all(baseURL, projectID, authToken)
+            if "errorMsg" in projectInventoryResponse:
+                return None, projectInventoryResponse
+            print("            %s items returned." %len(projectInventoryResponse))
+            projectInventoryCount += len(projectInventoryResponse["inventoryItems"])
+            # For display purposes
+            publishedState = "Published" if publishedState == "PUBLISHED" else "Not Published"
+            # Cycle through each item to get the CVL data
+            for inventoryItem in projectInventoryResponse["inventoryItems"]:
+                inventoryId = inventoryItem["inventoryId"]
+                componentId = inventoryItem["componentId"]
+                componentName = inventoryItem["componentName"]
+                componentVersionName = inventoryItem["versionName"]
+                selectedLicenseId = inventoryItem["licenseId"]
+                selectedLicense = inventoryItem["licenseName"]
+                inventoryName = inventoryItem["inventoryName"]
+                inventoryLink = baseURL + "/codeinsight/FNCI#myprojectdetails/?id=" + str(projectID) + "&tab=projectInventory&pinv=" + str(inventoryId)
+
+                # The project summary API currently returns the full license name 
+                # and not the SPDX ID so create mapping    
+                if releaseVersion <= "2024R3":
+                    if selectedLicenseId != "N/A":
+
+                        if selectedLicenseId in licenseMappings:
+                            selectedLicense = licenseMappings[selectedLicenseId]            
+                        else:
+                            logger.debug("Collecting license details for license id: %s" %selectedLicenseId)
+                            licenseDetails = common.api.license.license_lookup.get_license_details(baseURL, selectedLicenseId, authToken)
+
+                            if "errorMsg" in licenseDetails:
+                                logger.error("Error getting licese details for id: %s" %selectedLicenseId)
+                                return None, licenseDetails
+
+                            selectedLicense = licenseDetails["spdxIdentifier"]
+                    
+                            if selectedLicense in ["", "N/A"]:
+                                selectedLicense = licenseDetails["shortName"]
+                            
+                            licenseMappings[selectedLicenseId] = selectedLicense
+                    else:
+                        selectedLicense = "N/A"
+
+                # Determine if this is a new component for this project (parent/children) or another occurance
+                if componentId in inventoryData:     
+                    if componentVersionName in inventoryData[componentId]["componentVersions"]:
+                        if selectedLicense in inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"]:
+                            if publishedState in inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"]:
+                                    if projectName in inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"][publishedState]["projects"]:
+                                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"][publishedState]["projects"][projectName].append(inventoryLink)
+                                    else:
+                                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"][publishedState]["projects"][projectName] = []
+                                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"][publishedState]["projects"][projectName].append(inventoryLink)
+                            else:
+                                inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"][publishedState] = {}
+                                inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"][publishedState]["projects"] = {}
+                                inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"][publishedState]["projects"][projectName] = []
+                                inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"][publishedState]["projects"][projectName].append(inventoryLink)
+                        else:
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense] = {}
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"] = {}
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"][publishedState] = {}
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"][publishedState]["projects"] = {}
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"][publishedState]["projects"][projectName] = []
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"][publishedState]["projects"][projectName].append(inventoryLink)
+                    else:
+                        inventoryData[componentId]["componentVersions"][componentVersionName] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"][publishedState] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"][publishedState]["projects"] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"][publishedState]["projects"][projectName] = []
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"][publishedState]["projects"][projectName].append(inventoryLink)
+                else:
+                    inventoryData[componentId] = {}  # A dictionary using comp version as keys
+                    inventoryData[componentId]["componentName"] = componentName
+                    inventoryData[componentId]["componentVersions"] = {}  # A dictionary using selected license as keys
+                    inventoryData[componentId]["componentVersions"][componentVersionName] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"][publishedState] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"][publishedState]["projects"] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"][publishedState]["projects"][projectName] = []
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense]["publishedState"][publishedState]["projects"][projectName].append(inventoryLink)
+        inventoryCount[projectID] =  projectInventoryCount
+        inventoryCount["total"] += projectInventoryCount
+
+    return inventoryName, projectName, inventoryData, inventoryCount
+
+
+#------------------------------------------
+def compare_CV(componentName, primaryProject_C_Data, otherProject_C_Data):
+    print("    Compare versions for %s" %componentName)
+    tableRows = []
+    primaryProject_CV_Data = primaryProject_C_Data["componentVersions"]
+    otherProject_CV_Data = otherProject_C_Data["componentVersions"]
+
+    setPrimaryProject_CV_Data = set(primaryProject_CV_Data)
+    setOtherProject_CV_Data = set(otherProject_CV_Data)
+
+    common_CV = list((setPrimaryProject_CV_Data).intersection(setOtherProject_CV_Data))
+    addedToPrimaryCV= list((setPrimaryProject_CV_Data).difference(setOtherProject_CV_Data))
+    removedFromOtherCV = list((setOtherProject_CV_Data).difference(setPrimaryProject_CV_Data))
+
+    if len(common_CV) == 0:
+        print("        No common versions for: %s" %(componentName))
+
+        if len(primaryProject_CV_Data) ==  len(otherProject_CV_Data):
+            # There are an equal number of items in both projects
+            if len(primaryProject_CV_Data) == 1:
+                # Just a single version change what about the license
+                primaryProjectVerion = list(primaryProject_CV_Data.keys())[0]
+                otherProjectVerion = list(otherProject_CV_Data.keys())[0]
+
+                tableRows += compare_CVL(componentName, primaryProject_CV_Data, primaryProjectVerion, otherProject_CV_Data, otherProjectVerion)
+
+                return tableRows
+            else:
+                # Same number of CV items in each project but not way to know which ones could be related
+                tableRows += process_unreconcilable_CV_Items(componentName, primaryProject_CV_Data, otherProject_CV_Data)
+                return tableRows
+        else:
+            # Different number of versions for each set and none in common and no way to determine if one is an upgrade to
+            # another or not so just combine the information into a single row and mark as unreconcilable
+            tableRows += process_unreconcilable_CV_Items(componentName, primaryProject_CV_Data, otherProject_CV_Data)
+            return tableRows
+
+    else:  # There are one or more common components
+        for version in common_CV:
+            # It is a single unique match for this component
+            print("        Exact version match - %s" %version)
+            tableRows += compare_CVL(componentName, primaryProject_CV_Data, version, otherProject_CV_Data, version)
+
+        # Now deal with the unique items if there are any
+
+
+        if len(addedToPrimaryCV) !=0:
+            if  len(removedFromOtherCV) !=0:
+                matchType = "unreconcilable"
+            else:
+                matchType = "addedToPrimaryProject"
+
+            for version in addedToPrimaryCV:
+                # Pass the dict as the func expects it
+                partialRow = process_unique_component({version: primaryProject_CV_Data[version]})
+
+                if "errorMsg" in partialRow:
+                    return {"errorMsg", "%s for %s" %(partialRow["errorMsg"], componentName)}
+
+                tableRow = [componentName, None, None, None, None] + partialRow[0] + [matchType]
+                #tableRows += tableRow
+                tableRows.append(tableRow)
+
+        if len(removedFromOtherCV) !=0:
+            if  len(addedToPrimaryCV) !=0:
+                matchType = "unreconcilable"
+            else:
+                matchType = "removedFromOtherProject"
+
+            for version in removedFromOtherCV:
+                # Pass the dict as the func expects it
+                partialRow = process_unique_component({version: otherProject_CV_Data[version]})
+
+                if "errorMsg" in partialRow:
+                    return {"errorMsg", "%s for %s" %(partialRow["errorMsg"], componentName)}
+
+                tableRow = [componentName] + partialRow[0] +[ None, None, None, None, matchType]
+                tableRows.append(tableRow)
+
+        return tableRows
+
+
+#-----------------------------------------------------------------------
+#  There is a component with a matching version so the license
+#  needs to be looked at to determine if there are any differences
+#-----------------------------------------------------------------------    
+def compare_CVL(componentName, primaryProject_CV_Data, primaryProjectVerion, otherProject_CV_Data, otherProjectVerion):
+    tableRows = []
+    primaryProject_CVL_Data = primaryProject_CV_Data[primaryProjectVerion]["licenses"]
+    otherProject_CVL_Data = otherProject_CV_Data[otherProjectVerion]["licenses"]
+
+    print("        Compare licenses for %s : %s vs %s" %(componentName, primaryProjectVerion, otherProjectVerion))
+
+    setprimaryProject_CVL_Data = set(primaryProject_CVL_Data)
+    setotherProject_CVL_Data = set(otherProject_CVL_Data)
+
+    common_CVL = list((setprimaryProject_CVL_Data).intersection(setotherProject_CVL_Data))
+    addedToPrimary_CVL = list((setprimaryProject_CVL_Data).difference(setotherProject_CVL_Data))
+    removedFromOther_CVL = list((setotherProject_CVL_Data).difference(setprimaryProject_CVL_Data))
+
+    if len(common_CVL) == 0:
+        # There are no common licenses between the two project
+        if len(addedToPrimary_CVL) == len(removedFromOther_CVL) and len(addedToPrimary_CVL) == 1:
+            # Equal number of CV matches
+
+            # There is a single item in each project with this CV combination so the license has changed
+            primaryProjectLicense = addedToPrimary_CVL[0]
+            otherProjectLicense = removedFromOther_CVL[0]
+
+            tableRows = compare_CVLP(componentName, primaryProject_CVL_Data, primaryProjectVerion, primaryProjectLicense, otherProject_CVL_Data, otherProjectVerion, otherProjectLicense)
+
+            return tableRows
+
+        else:
+            # There is an uneven number of the same CV with different licenses in the projects
+            if len(addedToPrimary_CVL) !=0:
+                if  len(removedFromOther_CVL) !=0:
+                    matchType = "unreconcilable"
+                else:
+                    matchType = "addedToPrimaryProject"
+
+                for license in addedToPrimary_CVL:
+                    for publishedState in primaryProject_CVL_Data[license]["publishedState"]:
+                        primaryProjectProjects = primaryProject_CVL_Data[license]["publishedState"][publishedState]["projects"]
+                        tableRow = [componentName, None, None, None, None, primaryProjectVerion, license, primaryProjectProjects, publishedState, matchType]
+                        tableRows.append(tableRow)
+
+            if len(removedFromOther_CVL) !=0:
+                if  len(addedToPrimary_CVL) !=0:
+                    matchType = "unreconcilable"
+                else:
+                    matchType = "removedFromOtherProject"
+
+                for license in removedFromOther_CVL:
+                    for publishedState in otherProject_CVL_Data[license]["publishedState"]:
+                        otherProjectProjects = otherProject_CVL_Data[license]["publishedState"][publishedState]["projects"]
+                        tableRow = [componentName, otherProjectVerion, license, otherProjectProjects, publishedState, None, None, None, None, matchType]
+                        tableRows.append(tableRow)
+
+            return tableRows
+    else:
+        # There are common licenses for this CV item so report on those
+        for license in common_CVL:
+            tableRows += compare_CVLP(componentName, primaryProject_CVL_Data, primaryProjectVerion, license, otherProject_CVL_Data, otherProjectVerion, license)
+
+        if len(addedToPrimary_CVL) !=0:
+            if  len(removedFromOther_CVL) !=0:
+                matchType = "unreconcilable"
+            else:
+                matchType = "addedToPrimaryProject"
+
+            for license in addedToPrimary_CVL:
+                for publishedState in primaryProject_CVL_Data[license]["publishedState"]:
+                    primaryProjectProjects = primaryProject_CVL_Data[license]["publishedState"][publishedState]["projects"]
+                    tableRow = [componentName, None, None, None, None, primaryProjectVerion, license, primaryProjectProjects, publishedState, matchType]
+                    tableRows.append(tableRow)
+
+        if len(removedFromOther_CVL) !=0:
+            if  len(addedToPrimary_CVL) !=0:
+                matchType = "unreconcilable"
+            else:
+                matchType = "removedFromOtherProject"
+
+            for license in removedFromOther_CVL:
+                for publishedState in otherProject_CVL_Data[license]["publishedState"]:
+                    otherProjectProjects = otherProject_CVL_Data[license]["publishedState"][publishedState]["projects"]
+                    tableRow = [componentName, otherProjectVerion, license, otherProjectProjects, publishedState, None, None, None, None, matchType]
+                    tableRows.append(tableRow)
+
+        return tableRows
+
+
+#------------------------------
+def compare_CVLP(componentName, primaryProject_CVL_Data, primaryProjectVerion, primaryProjectLicense, otherProject_CVL_Data, otherProjectVerion, otherProjectLicense):
+    tableRows = []
+    primaryProject_CVLP_Data = primaryProject_CVL_Data[primaryProjectLicense]["publishedState"]
+    otherProject_CVLP_Data = otherProject_CVL_Data[otherProjectLicense]["publishedState"]
+       
+    print("            Compare published state for %s : %s-%s vs %s-%s" %(componentName, primaryProjectVerion, primaryProjectLicense, otherProjectVerion, otherProjectLicense))
+
+    setprimaryProject_CVLP_Data = set(primaryProject_CVLP_Data)
+    setotherProject_CVLP_Data = set(otherProject_CVLP_Data)
+
+    common_CVLP = list((setprimaryProject_CVLP_Data).intersection(setotherProject_CVLP_Data))
+    addedToPrimary_CVLP = list((setprimaryProject_CVLP_Data).difference(setotherProject_CVLP_Data))
+    removedFromOther_CVLP = list((setotherProject_CVLP_Data).difference(setprimaryProject_CVLP_Data))  
+
+    if len(common_CVLP) == 0:          
+        if len(addedToPrimary_CVLP) == len(removedFromOther_CVLP) and len(addedToPrimary_CVLP) == 1:
+            # Just a single CVL items from each hierarchy so assume a change between projects          
+            primaryProjectPublishedState = addedToPrimary_CVLP[0]
+            otherProjectPublishedState = removedFromOther_CVLP[0]
+
+            primaryProjectProjects = primaryProject_CVLP_Data[primaryProjectPublishedState]["projects"]  
+            otherProjectProjects = otherProject_CVLP_Data[otherProjectPublishedState]["projects"]
+
+            tableRow = [componentName, otherProjectVerion, otherProjectLicense,  otherProjectProjects, otherProjectPublishedState, primaryProjectVerion, primaryProjectLicense, primaryProjectProjects, primaryProjectPublishedState]
+            tableRows.append(tableRow)
+            return tableRows
+            
+        else:
+            #There are more than single non common CVLP match so print them out
+            if len(addedToPrimary_CVLP) !=0:
+                if  len(removedFromOther_CVLP) !=0:
+                    matchType = "unreconcilable"
+                else:
+                    matchType = "addedToPrimaryProject"
+                
+                for publishedState in addedToPrimary_CVLP:
+                    primaryProjectProjects = primaryProject_CVLP_Data[publishedState]["projects"]
+                    tableRow = [componentName, None, None, None, None, primaryProjectVerion, primaryProjectLicense, primaryProjectProjects, publishedState, matchType]
+                    tableRows.append(tableRow)
+
+            if len(removedFromOther_CVLP) !=0:
+                if  len(addedToPrimary_CVLP) !=0:
+                    matchType = "unreconcilable"
+                else:
+                    matchType = "removedFromOtherProject"
+                    
+                for publishedState in removedFromOther_CVLP:
+                    otherProjectProjects = otherProject_CVLP_Data[publishedState]["projects"]
+                    tableRow = [componentName, otherProjectVerion, otherProjectLicense, otherProjectProjects, publishedState, None, None, None, None, matchType]
+                    tableRows.append(tableRow)
+    else:
+        
+        for publishedState in common_CVLP:
+            primaryProjectProjects = primaryProject_CVLP_Data[publishedState]["projects"]
+            otherProjectProjects = otherProject_CVLP_Data[publishedState]["projects"]
+            tableRow = [componentName, otherProjectVerion, otherProjectLicense, otherProjectProjects, publishedState, primaryProjectVerion, primaryProjectLicense, primaryProjectProjects, publishedState]
+            tableRows.append(tableRow)
+
+
+        if len(addedToPrimary_CVLP) !=0:
+            if  len(removedFromOther_CVLP) !=0:
+                matchType = "unreconcilable"
+            else:
+                matchType = "addedToPrimaryProject"
+            
+            for publishedState in addedToPrimary_CVLP:
+                primaryProjectProjects = primaryProject_CVLP_Data[publishedState]["projects"]
+                tableRow = [componentName, None, None, None, None, primaryProjectVerion, primaryProjectLicense, primaryProjectProjects, publishedState, matchType]
+                tableRows.append(tableRow)
+
+        if len(removedFromOther_CVLP) !=0:
+            if  len(addedToPrimary_CVLP) !=0:
+                matchType = "unreconcilable"
+            else:
+                matchType = "removedFromOtherProject"
+
+            for publishedState in removedFromOther_CVLP:
+                otherProjectProjects = otherProject_CVLP_Data[publishedState]["projects"]
+                tableRow = [componentName, otherProjectVerion, otherProjectLicense, otherProjectProjects, publishedState, None, None, None, None, matchType]
+                tableRows.append(tableRow)
+
+        return tableRows
+   
+#------------------------------
+def process_unique_component(componentVersionDetails):
+
+    partialRows = []
+
+    for version in componentVersionDetails:
+        licenses = componentVersionDetails[version]["licenses"]
+        
+        numLicenses = len(licenses)
+
+        if numLicenses == 0:
+            logger.error("No license field in component data")
+            return {"errorMsg": "No license field in component data"}
+        else:
+            # Cycle though each license to create a row entry
+            for licenseName in licenses:
+                # Get the publication states for each of the CVL items
+                publicationStates = licenses[licenseName]["publishedState"]
+                for publicationState in publicationStates:
+                    projects = licenses[licenseName]["publishedState"][publicationState]["projects"]
+                    partialRows.append([version, licenseName, projects, publicationState])
+
+    return partialRows
+
+#----------------------------------
+def process_unreconcilable_CV_Items(componentName, primaryProject_CV_Data, otherProject_CV_Data):
+    tableRows = []
+            
+    matchType = "unreconcilable"
+
+    partialRows = process_unique_component(primaryProject_CV_Data)
+
+    if "errorMsg" in partialRows:
+        return {"errorMsg", "%s for %s" %(partialRows["errorMsg"],  componentName)}
+    
+    for partialRow in partialRows:
+        tableRow = [componentName, None, None, None, None] + partialRow + [matchType]
+        tableRows.append(tableRow)
+
+    partialRows = process_unique_component(otherProject_CV_Data)
+
+    if "errorMsg" in partialRows:
+        return {"errorMsg", "%s for %s" %(partialRows["errorMsg"],  componentName)}
+    
+    for partialRow in partialRows:
+        tableRow = [componentName] + partialRow + [None, None, None, None, matchType]
+        tableRows.append(tableRow)
+
+    return tableRows
+#---------------------------------------------------------------------------------------
+def get_project_details_new(baseURL, authToken, projectID, reportData):
+    inventoryData = {}  # Create a dictionary containing the inventory data using name strings as keys
+    inventoryCount = {}
+    inventoryCount["total"] = 0
+
+    # reportOptions = reportData["reportOptions"]
+    releaseVersion = reportData["releaseVersion"]
+    includeUnpublishedInventory = False  # True/False
+
+    projectList = common.project_heirarchy.create_project_heirarchy(baseURL, authToken, projectID, False)
+
+    #  Gather the details for each project and summerize the datas
+    for project in projectList:
+        projectName = project["projectName"]
+    projectInventoryCount = 0
+
+    if includeUnpublishedInventory:
+        publishedStates = ["PUBLISHED", "UNPUBLISHED"]
+    else:
+        publishedStates = ["PUBLISHED"]
+
+        for publishedState in publishedStates:
+
+            logger.info(
+                "        Getting %s inventory for project: %s %s" % (publishedState.lower(), projectName, projectID))
+            logger.info("        Getting %s inventory for project: %s" % (authToken, baseURL))
+            # projectInventoryResponse = common.api.project.get_inventory_summary.get_project_inventory_without_vulns(baseURL, projectID, authToken)
+            projectInventoryResponse = common.api.project.get_delta_inventory_from_last_scan.get_delta_inventory_from_last_scan_with_inventory_updated_type_new(baseURL, projectID, authToken)
+
+            if "errorMsg" in projectInventoryResponse:
+                return None, projectInventoryResponse
+            
+
+            print("            %s items returned." % len(projectInventoryResponse))
+            projectInventoryCount += len(projectInventoryResponse["inventoryItems"])
+            
+            # For display purposes
+            publishedState = "Published" if publishedState == "PUBLISHED" else "Not Published"
+            # Cycle through each item to get the CVL data
+            for inventoryItem in projectInventoryResponse["inventoryItems"]:
+                inventoryId = inventoryItem["inventoryId"]
+                componentId = inventoryItem["componentId"]
+                componentName = inventoryItem["componentName"]
+                componentVersionName = inventoryItem["versionName"]
+                selectedLicenseId = inventoryItem["licenseId"]
+                selectedLicense = inventoryItem["licenseName"]
+                inventoryName = inventoryItem["inventoryName"]
+                inventoryLink = baseURL + "/codeinsight/FNCI#myprojectdetails/?id=" + str(
+                    projectID) + "&tab=projectInventory&pinv=" + str(inventoryId)
+
+                # The project summary API currently returns the full license name
+                # and not the SPDX ID so create mapping
+                if releaseVersion <= "2024R3":
+                    if selectedLicenseId != "N/A":
+
+                        if selectedLicenseId in licenseMappings:
+                            selectedLicense = licenseMappings[selectedLicenseId]
+                        else:
+                            logger.debug("Collecting license details for license id: %s" % selectedLicenseId)
+                            licenseDetails = common.api.license.license_lookup.get_license_details(baseURL,
+                                                                                                   selectedLicenseId,
+                                                                                                   authToken)
+
+                            if "errorMsg" in licenseDetails:
+                                logger.error("Error getting licese details for id: %s" % selectedLicenseId)
+                                return None, licenseDetails
+
+                            selectedLicense = licenseDetails["spdxIdentifier"]
+
+                            if selectedLicense in ["", "N/A"]:
+                                selectedLicense = licenseDetails["shortName"]
+
+                            licenseMappings[selectedLicenseId] = selectedLicense
+                    else:
+                        selectedLicense = "N/A"
+
+                # Determine if this is a new component for this project (parent/children) or another occurance
+                if componentId in inventoryData:
+                    if componentVersionName in inventoryData[componentId]["componentVersions"]:
+                        if selectedLicense in inventoryData[componentId]["componentVersions"][componentVersionName][
+                            "licenses"]:
+                            if publishedState in \
+                                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                        selectedLicense]["publishedState"]:
+                                if projectName in inventoryData[componentId]["componentVersions"][componentVersionName][
+                                    "licenses"][selectedLicense]["publishedState"][publishedState]["projects"]:
+                                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                        selectedLicense]["publishedState"][publishedState]["projects"][
+                                        projectName].append(inventoryLink)
+                                else:
+                                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                        selectedLicense]["publishedState"][publishedState]["projects"][projectName] = []
+                                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                        selectedLicense]["publishedState"][publishedState]["projects"][
+                                        projectName].append(inventoryLink)
+                            else:
+                                inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                    selectedLicense]["publishedState"][publishedState] = {}
+                                inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                    selectedLicense]["publishedState"][publishedState]["projects"] = {}
+                                inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                    selectedLicense]["publishedState"][publishedState]["projects"][projectName] = []
+                                inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                    selectedLicense]["publishedState"][publishedState]["projects"][projectName].append(
+                                    inventoryLink)
+                        else:
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                selectedLicense] = {}
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                selectedLicense]["publishedState"] = {}
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                selectedLicense]["publishedState"][publishedState] = {}
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                selectedLicense]["publishedState"][publishedState]["projects"] = {}
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                selectedLicense]["publishedState"][publishedState]["projects"][projectName] = []
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                selectedLicense]["publishedState"][publishedState]["projects"][projectName].append(
+                                inventoryLink)
+                    else:
+                        inventoryData[componentId]["componentVersions"][componentVersionName] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                            selectedLicense] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                            selectedLicense]["publishedState"] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                            selectedLicense]["publishedState"][publishedState] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                            selectedLicense]["publishedState"][publishedState]["projects"] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                            selectedLicense]["publishedState"][publishedState]["projects"][projectName] = []
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                            selectedLicense]["publishedState"][publishedState]["projects"][projectName].append(
+                            inventoryLink)
+                else:
+                    inventoryData[componentId] = {}  # A dictionary using comp version as keys
+                    inventoryData[componentId]["componentName"] = componentName
+                    inventoryData[componentId]["componentVersions"] = {}  # A dictionary using selected license as keys
+                    inventoryData[componentId]["componentVersions"][componentVersionName] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                        selectedLicense] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense][
+                        "publishedState"] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense][
+                        "publishedState"][publishedState] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense][
+                        "publishedState"][publishedState]["projects"] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense][
+                        "publishedState"][publishedState]["projects"][projectName] = []
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense][
+                        "publishedState"][publishedState]["projects"][projectName].append(inventoryLink)
+        inventoryCount[projectID] = projectInventoryCount
+        inventoryCount["total"] += projectInventoryCount
+
+    return inventoryName, projectName, inventoryData, inventoryCount
+
+#---------------------------------------------------------------------------------------
+def get_project_details_modify(baseURL, authToken, projectID, reportData):
+    inventoryData = {}  # Create a dictionary containing the inventory data using name strings as keys
+    inventoryCount = {}
+    inventoryCount["total"] = 0
+
+    # reportOptions = reportData["reportOptions"]
+    releaseVersion = reportData["releaseVersion"]
+    includeUnpublishedInventory = False  # True/False
+
+    projectList = common.project_heirarchy.create_project_heirarchy(baseURL, authToken, projectID, False)
+
+    #  Gather the details for each project and summerize the datas
+    for project in projectList:
+        projectName = project["projectName"]
+    projectInventoryCount = 0
+
+    if includeUnpublishedInventory:
+        publishedStates = ["PUBLISHED", "UNPUBLISHED"]
+    else:
+        publishedStates = ["PUBLISHED"]
+
+        for publishedState in publishedStates:
+
+            logger.info(
+                "        Getting %s inventory for project: %s %s" % (publishedState.lower(), projectName, projectID))
+            logger.info("        Getting %s inventory for project: %s" % (authToken, baseURL))
+            # projectInventoryResponse = common.api.project.get_inventory_summary.get_project_inventory_without_vulns(baseURL, projectID, authToken)
+            projectInventoryResponse = common.api.project.get_delta_inventory_from_last_scan.get_delta_inventory_from_last_scan_with_inventory_updated_type_modify(baseURL, projectID, authToken)
+            if "errorMsg" in projectInventoryResponse:
+                return None, projectInventoryResponse
+            print("            %s items returned." % len(projectInventoryResponse))
+            projectInventoryCount += len(projectInventoryResponse["inventoryItems"])
+            # For display purposes
+            publishedState = "Published" if publishedState == "PUBLISHED" else "Not Published"
+            # Cycle through each item to get the CVL data
+            for inventoryItem in projectInventoryResponse["inventoryItems"]:
+                inventoryId = inventoryItem["inventoryId"]
+                componentId = inventoryItem["componentId"]
+                componentName = inventoryItem["componentName"]
+                componentVersionName = inventoryItem["versionName"]
+                selectedLicenseId = inventoryItem["licenseId"]
+                selectedLicense = inventoryItem["licenseName"]
+                inventoryName = inventoryItem["inventoryName"]
+                inventoryLink = baseURL + "/codeinsight/FNCI#myprojectdetails/?id=" + str(
+                    projectID) + "&tab=projectInventory&pinv=" + str(inventoryId)
+
+
+                # The project summary API currently returns the full license name
+                # and not the SPDX ID so create mapping
+                if releaseVersion <= "2024R3":
+                    if selectedLicenseId != "N/A":
+
+                        if selectedLicenseId in licenseMappings:
+                            selectedLicense = licenseMappings[selectedLicenseId]
+                        else:
+                            logger.debug("Collecting license details for license id: %s" % selectedLicenseId)
+                            licenseDetails = common.api.license.license_lookup.get_license_details(baseURL,
+                                                                                                   selectedLicenseId,
+                                                                                                   authToken)
+
+                            if "errorMsg" in licenseDetails:
+                                logger.error("Error getting licese details for id: %s" % selectedLicenseId)
+                                return None, licenseDetails
+
+                            selectedLicense = licenseDetails["spdxIdentifier"]
+
+                            if selectedLicense in ["", "N/A"]:
+                                selectedLicense = licenseDetails["shortName"]
+
+                            licenseMappings[selectedLicenseId] = selectedLicense
+                    else:
+                        selectedLicense = "N/A"
+
+                # Determine if this is a new component for this project (parent/children) or another occurance
+                if componentId in inventoryData:
+                    if componentVersionName in inventoryData[componentId]["componentVersions"]:
+                        if selectedLicense in inventoryData[componentId]["componentVersions"][componentVersionName][
+                            "licenses"]:
+                            if publishedState in \
+                                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                        selectedLicense]["publishedState"]:
+                                if projectName in inventoryData[componentId]["componentVersions"][componentVersionName][
+                                    "licenses"][selectedLicense]["publishedState"][publishedState]["projects"]:
+                                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                        selectedLicense]["publishedState"][publishedState]["projects"][
+                                        projectName].append(inventoryLink)
+                                else:
+                                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                        selectedLicense]["publishedState"][publishedState]["projects"][projectName] = []
+                                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                        selectedLicense]["publishedState"][publishedState]["projects"][
+                                        projectName].append(inventoryLink)
+                            else:
+                                inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                    selectedLicense]["publishedState"][publishedState] = {}
+                                inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                    selectedLicense]["publishedState"][publishedState]["projects"] = {}
+                                inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                    selectedLicense]["publishedState"][publishedState]["projects"][projectName] = []
+                                inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                    selectedLicense]["publishedState"][publishedState]["projects"][projectName].append(
+                                    inventoryLink)
+                        else:
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                selectedLicense] = {}
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                selectedLicense]["publishedState"] = {}
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                selectedLicense]["publishedState"][publishedState] = {}
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                selectedLicense]["publishedState"][publishedState]["projects"] = {}
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                selectedLicense]["publishedState"][publishedState]["projects"][projectName] = []
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                selectedLicense]["publishedState"][publishedState]["projects"][projectName].append(
+                                inventoryLink)
+                    else:
+                        inventoryData[componentId]["componentVersions"][componentVersionName] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                            selectedLicense] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                            selectedLicense]["publishedState"] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                            selectedLicense]["publishedState"][publishedState] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                            selectedLicense]["publishedState"][publishedState]["projects"] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                            selectedLicense]["publishedState"][publishedState]["projects"][projectName] = []
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                            selectedLicense]["publishedState"][publishedState]["projects"][projectName].append(
+                            inventoryLink)
+                else:
+                    inventoryData[componentId] = {}  # A dictionary using comp version as keys
+                    inventoryData[componentId]["componentName"] = componentName
+                    inventoryData[componentId]["componentVersions"] = {}  # A dictionary using selected license as keys
+                    inventoryData[componentId]["componentVersions"][componentVersionName] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                        selectedLicense] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense][
+                        "publishedState"] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense][
+                        "publishedState"][publishedState] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense][
+                        "publishedState"][publishedState]["projects"] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense][
+                        "publishedState"][publishedState]["projects"][projectName] = []
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense][
+                        "publishedState"][publishedState]["projects"][projectName].append(inventoryLink)
+        inventoryCount[projectID] = projectInventoryCount
+        inventoryCount["total"] += projectInventoryCount
+
+    return inventoryName, projectName, inventoryData, inventoryCount
+
+# ------------------------------------------
+#---------------------------------------------------------------------------------------
+def get_project_details_removed(baseURL, authToken, projectID, reportData):
+    inventoryData = {}  # Create a dictionary containing the inventory data using name strings as keys
+    inventoryCount = {}
+    inventoryCount["total"] = 0
+
+    # reportOptions = reportData["reportOptions"]
+    releaseVersion = reportData["releaseVersion"]
+    includeUnpublishedInventory = False  # True/False
+
+    projectList = common.project_heirarchy.create_project_heirarchy(baseURL, authToken, projectID, False)
+
+    #  Gather the details for each project and summerize the datas
+    for project in projectList:
+        projectName = project["projectName"]
+    projectInventoryCount = 0
+
+    if includeUnpublishedInventory:
+        publishedStates = ["PUBLISHED", "UNPUBLISHED"]
+    else:
+        publishedStates = ["PUBLISHED"]
+
+        for publishedState in publishedStates:
+
+            logger.info(
+                "        Getting %s inventory for project: %s %s" % (publishedState.lower(), projectName, projectID))
+            logger.info("        Getting %s inventory for project: %s" % (authToken, baseURL))
+            # projectInventoryResponse = common.api.project.get_inventory_summary.get_project_inventory_without_vulns(baseURL, projectID, authToken)
+            projectInventoryResponse = common.api.project.get_delta_inventory_from_last_scan.get_delta_inventory_from_last_scan_with_inventory_updated_type_removed(baseURL, projectID, authToken)
+            if "errorMsg" in projectInventoryResponse:
+                return None, projectInventoryResponse
+            print("            %s items returned." % len(projectInventoryResponse))
+            projectInventoryCount += len(projectInventoryResponse["inventoryItems"])
+            # For display purposes
+            publishedState = "Published" if publishedState == "PUBLISHED" else "Not Published"
+            # Cycle through each item to get the CVL data
+            for inventoryItem in projectInventoryResponse["inventoryItems"]:
+                inventoryId = inventoryItem["inventoryId"]
+                componentId = inventoryItem["componentId"]
+                componentName = inventoryItem["componentName"]
+                componentVersionName = inventoryItem["versionName"]
+                selectedLicenseId = inventoryItem["licenseId"]
+                selectedLicense = inventoryItem["licenseName"]
+                inventoryName = inventoryItem["inventoryName"]
+                inventoryLink = baseURL + "/codeinsight/FNCI#myprojectdetails/?id=" + str(
+                    projectID) + "&tab=projectInventory&pinv=" + str(inventoryId)
+
+                # The project summary API currently returns the full license name
+                # and not the SPDX ID so create mapping
+                if releaseVersion <= "2024R3":
+                    if selectedLicenseId != "N/A":
+
+                        if selectedLicenseId in licenseMappings:
+                            selectedLicense = licenseMappings[selectedLicenseId]
+                        else:
+                            logger.debug("Collecting license details for license id: %s" % selectedLicenseId)
+                            licenseDetails = common.api.license.license_lookup.get_license_details(baseURL,
+                                                                                                   selectedLicenseId,
+                                                                                                   authToken)
+
+                            if "errorMsg" in licenseDetails:
+                                logger.error("Error getting licese details for id: %s" % selectedLicenseId)
+                                return None, licenseDetails
+
+                            selectedLicense = licenseDetails["spdxIdentifier"]
+
+                            if selectedLicense in ["", "N/A"]:
+                                selectedLicense = licenseDetails["shortName"]
+
+                            licenseMappings[selectedLicenseId] = selectedLicense
+                    else:
+                        selectedLicense = "N/A"
+
+                # Determine if this is a new component for this project (parent/children) or another occurance
+                if componentId in inventoryData:
+                    if componentVersionName in inventoryData[componentId]["componentVersions"]:
+                        if selectedLicense in inventoryData[componentId]["componentVersions"][componentVersionName][
+                            "licenses"]:
+                            if publishedState in \
+                                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                        selectedLicense]["publishedState"]:
+                                if projectName in inventoryData[componentId]["componentVersions"][componentVersionName][
+                                    "licenses"][selectedLicense]["publishedState"][publishedState]["projects"]:
+                                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                        selectedLicense]["publishedState"][publishedState]["projects"][
+                                        projectName].append(inventoryLink)
+                                else:
+                                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                        selectedLicense]["publishedState"][publishedState]["projects"][projectName] = []
+                                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                        selectedLicense]["publishedState"][publishedState]["projects"][
+                                        projectName].append(inventoryLink)
+                            else:
+                                inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                    selectedLicense]["publishedState"][publishedState] = {}
+                                inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                    selectedLicense]["publishedState"][publishedState]["projects"] = {}
+                                inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                    selectedLicense]["publishedState"][publishedState]["projects"][projectName] = []
+                                inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                    selectedLicense]["publishedState"][publishedState]["projects"][projectName].append(
+                                    inventoryLink)
+                        else:
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                selectedLicense] = {}
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                selectedLicense]["publishedState"] = {}
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                selectedLicense]["publishedState"][publishedState] = {}
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                selectedLicense]["publishedState"][publishedState]["projects"] = {}
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                selectedLicense]["publishedState"][publishedState]["projects"][projectName] = []
+                            inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                                selectedLicense]["publishedState"][publishedState]["projects"][projectName].append(
+                                inventoryLink)
+                    else:
+                        inventoryData[componentId]["componentVersions"][componentVersionName] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                            selectedLicense] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                            selectedLicense]["publishedState"] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                            selectedLicense]["publishedState"][publishedState] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                            selectedLicense]["publishedState"][publishedState]["projects"] = {}
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                            selectedLicense]["publishedState"][publishedState]["projects"][projectName] = []
+                        inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                            selectedLicense]["publishedState"][publishedState]["projects"][projectName].append(
+                            inventoryLink)
+                else:
+                    inventoryData[componentId] = {}  # A dictionary using comp version as keys
+                    inventoryData[componentId]["componentName"] = componentName
+                    inventoryData[componentId]["componentVersions"] = {}  # A dictionary using selected license as keys
+                    inventoryData[componentId]["componentVersions"][componentVersionName] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][
+                        selectedLicense] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense][
+                        "publishedState"] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense][
+                        "publishedState"][publishedState] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense][
+                        "publishedState"][publishedState]["projects"] = {}
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense][
+                        "publishedState"][publishedState]["projects"][projectName] = []
+                    inventoryData[componentId]["componentVersions"][componentVersionName]["licenses"][selectedLicense][
+                        "publishedState"][publishedState]["projects"][projectName].append(inventoryLink)
+        inventoryCount[projectID] = projectInventoryCount
+        inventoryCount["total"] += projectInventoryCount
+
+    return inventoryName, projectName, inventoryData, inventoryCount
+
+# ------------------------------------------
